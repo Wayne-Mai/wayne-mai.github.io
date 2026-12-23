@@ -1,0 +1,119 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  HUGO_VERSION: '0.136.5'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - name: Read version
+        uses: actions/checkout@v4
+        with:
+          path: self
+          persist-credentials: false
+      - id: version
+        run: |
+          sha=$(tr -d '[:space:]' < self/source-version.txt)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Bad version file"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # Plain git instead of actions/checkout, which prints the commit message to the log
+      - name: Fetch site files
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$SOURCE_READ_KEY" > ~/.ssh/source)
+          curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND='ssh -i ~/.ssh/source -o IdentitiesOnly=yes'
+          git init -q site && cd site
+          git remote add origin "git@github.com:$SOURCE_REPO.git"
+          git sparse-checkout set --no-cone /assets/ /config/ /content/ /data/ /layouts/ /static/ \
+            /go.mod /go.sum /hugoblox.yaml /hugo_stats.json
+          git fetch -q --depth 1 --filter=blob:none origin "$SHA"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          rm -rf .git ~/.ssh/source
+      - name: Set up Hugo
+        uses: peaceiris/actions-hugo@v2
+        with:
+          hugo-version: ${{ env.HUGO_VERSION }}
+          extended: true
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/hugo_cache_runner/
+          key: ${{ runner.os }}-hugomod-${{ hashFiles('site/go.mod') }}
+          restore-keys: ${{ runner.os }}-hugomod-
+      - name: Build
+        working-directory: site
+        env:
+          HUGO_ENVIRONMENT: production
+        run: hugo --minify --baseURL "https://wayne-mai.github.io/"
+      - name: Check output
+        working-directory: site
+        env:
+          BLOCKED_TEXT: ${{ secrets.BLOCKED_TEXT }}
+        run: |
+          [ -n "$BLOCKED_TEXT" ] || { echo "BLOCKED_TEXT is not set"; exit 1; }
+          if grep -rqF -- "$BLOCKED_TEXT" public/; then
+            echo "Blocked text found in the built site. Not publishing."
+            exit 1
+          fi
+      - name: Search index
+        working-directory: site
+        run: npx --yes pagefind --site public
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/public
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  # Keep only the current run and deployment
+  cleanup:
+    needs: deploy
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      actions: write
+      deployments: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          gh api --paginate "repos/$REPO/actions/runs?status=completed" --jq '.workflow_runs[].id' |
+            while read -r id; do
+              [ "$id" = "$GITHUB_RUN_ID" ] || gh api -X DELETE "repos/$REPO/actions/runs/$id" || true
+            done
+          gh api --paginate "repos/$REPO/deployments?environment=github-pages" --jq '.[].id' | tail -n +2 |
+            while read -r id; do
+              gh api -X DELETE "repos/$REPO/deployments/$id" || true
+            done
